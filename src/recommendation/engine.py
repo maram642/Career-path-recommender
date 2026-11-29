@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Iterable
-from types import SimpleNamespace
 
 import pandas as pd
 import torch
+from torch_geometric.data import Data
 
 from src.gnn.graph_data import GraphProtocol, build_pyg_data, load_graph_tables, split_positive_edges
-from src.gnn.models import GraphSAGELinkPredictor
+from src.gnn.models import GraphSAGELinkPredictor, RGCNLinkPredictor
 from src.recommendation.candidate_generator import generate_candidates
 from src.recommendation.explainer import explain_candidate
 from src.recommendation.profile_processor import (
@@ -28,35 +30,36 @@ class CareerRecommendationEngine:
         )
         if not self.config_path.is_file():
             raise FileNotFoundError(f"Missing Phase 7 model config: {self.config_path}")
-        import json
-
         self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
-        if self.config.get("selected_model") != "GraphSAGE":
+        self.selected_model = str(self.config.get("selected_model", ""))
+        if self.selected_model not in {"GraphSAGE", "R-GCN"}:
             raise ValueError(
-                f"Phase 8 currently supports the selected GraphSAGE model, got "
-                f"{self.config.get('selected_model')}"
+                "Phase 8 requires a selected GraphSAGE or R-GCN checkpoint, got "
+                f"{self.selected_model!r}"
             )
         self.checkpoint_path = (
             self.project_dir / "models" / "phase7" / "selected_model.pt"
         )
         if not self.checkpoint_path.is_file():
             raise FileNotFoundError(
-                f"Missing selected GraphSAGE checkpoint: {self.checkpoint_path}"
+                f"Missing selected GNN checkpoint: {self.checkpoint_path}"
             )
 
         self.frames = load_graph_tables(self.project_dir)
+        self.model: GraphSAGELinkPredictor | RGCNLinkPredictor
+        self.model_parameters = self._model_parameters()
         runtime_cache = (
-            self.project_dir / "models" / "phase8" / "graphsage_runtime.pt"
+            self.project_dir / "models" / "phase8" / "model_runtime.pt"
         )
-        if runtime_cache.is_file():
-            cache = torch.load(runtime_cache, map_location="cpu")
+        cache_signature = self._runtime_cache_signature()
+        cache = (
+            torch.load(runtime_cache, map_location="cpu")
+            if runtime_cache.is_file()
+            else None
+        )
+        if isinstance(cache, dict) and cache.get("signature") == cache_signature:
             in_channels = int(cache["in_channels"])
-            self.model = GraphSAGELinkPredictor(
-                in_channels=in_channels,
-                hidden_channels=64,
-                embedding_channels=32,
-                dropout=0.25,
-            )
+            self.model = self._new_model(in_channels)
             self.model.load_state_dict(
                 torch.load(self.checkpoint_path, map_location="cpu")
             )
@@ -64,6 +67,7 @@ class CareerRecommendationEngine:
             self.data = SimpleNamespace(
                 x=cache["x"],
                 edge_index=cache["edge_index"],
+                edge_type=cache["edge_type"],
                 num_nodes=int(cache["num_nodes"]),
                 num_node_features=in_channels,
             )
@@ -82,27 +86,21 @@ class CareerRecommendationEngine:
             )
             self.occupation_offset = int(self.offsets["occupation_offset"][0])
             self.skill_offset = int(self.offsets["skill_offset"][0])
-            self.model = GraphSAGELinkPredictor(
-                in_channels=int(self.data.num_node_features),
-                hidden_channels=64,
-                embedding_channels=32,
-                dropout=0.25,
-            )
+            self.model = self._new_model(int(self.data.num_node_features))
             self.model.load_state_dict(
                 torch.load(self.checkpoint_path, map_location="cpu")
             )
             self.model.eval()
             with torch.no_grad():
-                self.embeddings = self.model.encode(
-                    self.data.x,
-                    self.data.edge_index,
-                )
+                self.embeddings = self._encode(self.data)
             runtime_cache.parent.mkdir(parents=True, exist_ok=True)
             torch.save(
                 {
+                    "signature": cache_signature,
                     "in_channels": int(self.data.num_node_features),
                     "x": self.data.x,
                     "edge_index": self.data.edge_index,
+                    "edge_type": self.data.edge_type,
                     "embeddings": self.embeddings,
                     "num_nodes": int(self.data.num_nodes),
                     "occupation_offset": self.occupation_offset,
@@ -120,6 +118,77 @@ class CareerRecommendationEngine:
             dtype=str,
             keep_default_na=False,
         )
+
+    def _model_parameters(self) -> dict[str, int | float]:
+        configured = self.config.get("model_parameters", {})
+        if not isinstance(configured, dict):
+            raise ValueError("model_parameters in the model config must be an object")
+        if self.selected_model == "GraphSAGE":
+            defaults: dict[str, int | float] = {
+                "hidden_channels": 64,
+                "embedding_channels": 32,
+                "dropout": 0.25,
+            }
+        else:
+            defaults = {
+                "hidden_channels": 48,
+                "embedding_channels": 24,
+                "num_bases": 8,
+                "num_relations": 6,
+                "dropout": 0.25,
+            }
+        return {**defaults, **configured}
+
+    def _new_model(
+        self,
+        in_channels: int,
+    ) -> GraphSAGELinkPredictor | RGCNLinkPredictor:
+        parameters = self.model_parameters
+        if self.selected_model == "GraphSAGE":
+            return GraphSAGELinkPredictor(
+                in_channels=in_channels,
+                hidden_channels=int(parameters["hidden_channels"]),
+                embedding_channels=int(parameters["embedding_channels"]),
+                dropout=float(parameters["dropout"]),
+            )
+        return RGCNLinkPredictor(
+            in_channels=in_channels,
+            num_relations=int(parameters["num_relations"]),
+            hidden_channels=int(parameters["hidden_channels"]),
+            embedding_channels=int(parameters["embedding_channels"]),
+            num_bases=int(parameters["num_bases"]),
+            dropout=float(parameters["dropout"]),
+        )
+
+    def _encode(self, data: Data | SimpleNamespace) -> torch.Tensor:
+        if isinstance(self.model, RGCNLinkPredictor):
+            return self.model.encode(data.x, data.edge_index, data.edge_type)
+        return self.model.encode(data.x, data.edge_index)
+
+    def _runtime_cache_signature(self) -> dict[str, object]:
+        integrated = self.project_dir / "data" / "graph" / "integrated"
+        graph_files = (
+            "job_nodes.csv",
+            "occupation_nodes.csv",
+            "skill_nodes.csv",
+            "job_skill_edges.csv",
+            "job_occupation_edges.csv",
+            "occupation_skill_edges.csv",
+        )
+        files = [self.checkpoint_path, *(integrated / name for name in graph_files)]
+        return {
+            "cache_version": 2,
+            "selected_model": self.selected_model,
+            "model_parameters": self.model_parameters,
+            "seed": int(self.config.get("seed", 42)),
+            "files": {
+                str(path.relative_to(self.project_dir)): {
+                    "size": path.stat().st_size,
+                    "modified_ns": path.stat().st_mtime_ns,
+                }
+                for path in files
+            },
+        }
 
     def _map_occupation(self, target_occupation: str) -> tuple[object, list[dict[str, object]]]:
         direct = match_target_occupation(
@@ -184,9 +253,15 @@ class CareerRecommendationEngine:
         target_occupation: str,
         top_k: int = 10,
     ) -> dict[str, object]:
-        top_k = int(top_k)
-        if top_k < 0:
-            raise ValueError("top_k must be zero or a positive integer")
+        if isinstance(top_k, bool):
+            raise ValueError("top_k must be a non-negative integer")
+        try:
+            requested_top_k = int(top_k)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("top_k must be a non-negative integer") from error
+        if requested_top_k != top_k or requested_top_k < 0:
+            raise ValueError("top_k must be a non-negative integer")
+        top_k = requested_top_k
 
         occupation_match, occupation_alternatives = self._map_occupation(
             target_occupation
@@ -219,9 +294,7 @@ class CareerRecommendationEngine:
             matched_skills["esco_uri"].astype(str).tolist()
         )
 
-        candidates, supporting_relations = generate_candidates(
-            occupation_match.uri,
-            self.frames["occupation_skill"],
+        candidates = generate_candidates(
             self.frames["skills"],
             existing_uris,
         )
@@ -262,8 +335,8 @@ class CareerRecommendationEngine:
 
         recommendations = []
         for _, row in candidates.sort_values(
-            "model_score",
-            ascending=False,
+            ["model_score", "skill_uri"],
+            ascending=[False, True],
         ).head(top_k).iterrows():
             relation_row = row
             explanations = explain_candidate(
@@ -278,7 +351,7 @@ class CareerRecommendationEngine:
                     "reuse_level": str(row.get("reuseLevel", "")),
                     "description": str(row.get("description", "")),
                     "model_score": float(row["model_score"]),
-                    "score_kind": "occupation_skill_link_probability",
+                    "score_kind": "uncalibrated_sigmoid_compatibility_score",
                     "occupation_relevance": explanations[
                         "occupation_relevance"
                     ],

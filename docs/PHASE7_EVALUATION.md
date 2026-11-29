@@ -7,40 +7,23 @@ Phase 7 evaluates saved artifacts without retraining the classical or GNN models
 - Seed: 42
 - Positive split: 70% train, 10% validation, 20% test
 - Known ESCO occupation-skill positives are excluded from every negative sample
-- Ranking candidates use test-positive skills plus 10 sampled negative skills
-- GraphSAGE and R-GCN were reranked using their saved checkpoints
+- Binary negative pairs are unique across train, validation and test.
+- Ranking candidates use each held-out positive plus exactly 10 unique negative skills per occupation-positive pair. Ranking negatives also exclude all known ESCO links and binary train/validation negatives.
+- GraphSAGE and R-GCN are evaluated using their saved checkpoints
 - Classical metrics come from the saved Phase 5 artifacts
 - No statistical multi-seed experiment was available
 
-The candidate protocol is shared by the classical and GNN ranking artifacts. Binary test sets and ranking candidate sets are still conceptually different: binary results classify tabular pairs or GNN candidate pairs, while ranking metrics rank skills for each test occupation.
+GNN selection is performed using validation NDCG@10 before test metrics are evaluated. The test set is for final reporting only. Binary and ranking metrics use separate candidate protocols; ranking is sampled-candidate evaluation, not a full-catalog ranking.
 
 ## Comparison
 
-The full saved comparison is in:
+The corrected comparison outputs are written to:
 
+- `reports/model_comparison.csv`
+- `reports/evaluation_report.md`
 - `reports/phase7/model_comparison.csv`
 
-Best single-seed saved result for:
-
-- Binary precision: Logistic Regression
-- Binary recall: Training Skill Popularity
-- Binary F1: XGBoost
-- ROC-AUC: XGBoost
-- PR-AUC: Random Forest
-- Precision@5 and Recall@5: Random Forest
-- Precision@10 and Recall@10: Random Forest
-- NDCG@5 and NDCG@10: GraphSAGE
-- MRR: XGBoost
-
-No model is statistically superior according to repeated-seed evidence because that evidence does not exist.
-
-## Experimental findings
-
-GraphSAGE obtained higher NDCG and MRR than R-GCN in the reranked saved-checkpoint evaluation.
-
-R-GCN has higher test recall and F1 than GraphSAGE, but lower precision and lower ranking PR-AUC.
-
-Random Forest and XGBoost remain strong classical baselines. The popularity baseline is competitive in recall and can remain useful as a simple baseline, but it is not the strongest ranking method overall.
+The historical result files were generated under the earlier candidate sampler and test-selected model protocol. They are exploratory only and must not be used as final results. The corrected experiment must be executed before reporting model values or metric winners.
 
 A direct causal ablation of relation types was not run. Therefore, the project can conclude that R-GCN consumes multiple relation types, but it cannot claim that relation types improved performance compared with GraphSAGE without an R-GCN no-relation ablation.
 
@@ -69,22 +52,23 @@ The false-positive/false-negative counts are candidate-ranking approximations an
 
 ## Final model selection
 
-The selection script averages NDCG@5, NDCG@10, MRR, and PR-AUC. It selected GraphSAGE from the available single-seed results.
+The Phase 7 notebook selects GraphSAGE versus R-GCN by validation NDCG@10 only, before running test evaluation. The selected checkpoint and architecture parameters are saved after test metrics are produced.
 
 The selected artifact is:
 
 - `models/phase7/selected_model.pt`
 - `models/phase7/selected_model_config.json`
 
-This is the best available ranking candidate for the next implementation phase, not proof of statistical dominance.
+This is the validation-selected model for deployment, not proof of statistical dominance.
 
 ## Limitations
 
-- Only seed 42 has saved results.
+- Only seed 42 is currently configured; multiple seeds are needed for robustness.
 - Classical individual checkpoints are not all saved.
 - GNN binary and classical binary test protocols are not identical artifacts.
 - No R-GCN relation ablation was run.
 - No paired statistical significance test was run.
+- Candidate negatives are sampled; no full-catalog ranking result is available.
 - Per-occupation results are sensitive to the number of test positives.
 - LinkedIn mappings remain incomplete for many jobs and skill categories.
 

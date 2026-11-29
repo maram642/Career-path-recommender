@@ -18,8 +18,9 @@ def explain_candidate(
         )
     else:
         relation_text = (
-            f"The ESCO graph records a relationship between "
-            f"{occupation_label} and this skill."
+            f"The model ranked this skill for {occupation_label} using learned "
+            "occupation-skill compatibility. This is a prediction, not a claim "
+            "that the ESCO graph contains this relationship."
         )
     description = str(candidate.get("description", "")).strip()
     return {

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
-
 import numpy as np
 import pandas as pd
 import torch
 from sklearn.feature_extraction.text import HashingVectorizer
 from torch_geometric.data import Data
+
+from src.data.negative_sampling import (
+    sample_negative_pairs as sample_shared_negative_pairs,
+)
 
 
 RANDOM_SEED = 42
@@ -81,44 +83,13 @@ def sample_negative_pairs(
     protocol: GraphProtocol,
 ) -> dict[str, pd.DataFrame]:
     """Sample unique negative pairs absent from all complete positives."""
-    complete = set()
-    for frame in positive_splits.values():
-        complete.update(zip(frame["source_id"], frame["target_id"]))
-    occupation_ids = occupations["occupation_uri"].astype(str).tolist()
-    skill_ids = skills["skill_uri"].astype(str).tolist()
-    occupation_idx = occupations.set_index("occupation_uri")["occupation_idx"]
-    skill_idx = skills.set_index("skill_uri")["skill_idx"]
-    rng = np.random.default_rng(protocol.seed)
-    outputs = {}
-    for split_name, positive in positive_splits.items():
-        wanted = len(positive) * protocol.negatives_per_positive
-        sampled: set[tuple[str, str]] = set()
-        rows = []
-        attempts = 0
-        while len(rows) < wanted:
-            batch_size = max(wanted * 2, 10000)
-            occupation_choices = rng.choice(occupation_ids, size=batch_size, replace=True)
-            skill_choices = rng.choice(skill_ids, size=batch_size, replace=True)
-            for occupation_id, skill_id in zip(occupation_choices, skill_choices):
-                pair = (str(occupation_id), str(skill_id))
-                if pair in complete or pair in sampled:
-                    continue
-                sampled.add(pair)
-                rows.append(
-                    {
-                        "source_idx": str(occupation_idx.loc[pair[0]]),
-                        "target_idx": str(skill_idx.loc[pair[1]]),
-                        "source_id": pair[0],
-                        "target_id": pair[1],
-                    }
-                )
-                if len(rows) >= wanted:
-                    break
-            attempts += 1
-            if attempts > 100:
-                raise RuntimeError(f"Negative sampling exhausted for {split_name}")
-        outputs[split_name] = pd.DataFrame(rows)
-    return outputs
+    return sample_shared_negative_pairs(
+        occupations,
+        skills,
+        positive_splits,
+        count_per_positive=protocol.negatives_per_positive,
+        seed=protocol.seed,
+    )
 
 
 def build_node_features(

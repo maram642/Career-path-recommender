@@ -10,5 +10,6 @@ xgboost
 torch
 torch-geometric
 streamlit
+plotly
 pytest
 psutil

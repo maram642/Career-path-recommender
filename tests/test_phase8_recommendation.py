@@ -7,6 +7,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from src.recommendation.candidate_generator import generate_candidates
 from src.recommendation.engine import CareerRecommendationEngine
 from src.recommendation.profile_processor import process_skill_profile
 
@@ -53,29 +54,27 @@ class Phase8RecommendationTests(unittest.TestCase):
         self.assertEqual(result["recommendations"], [])
         self.assertEqual(len(result["unmatched_skills"]), 1)
 
-    def test_complete_profile_can_produce_no_recommendations(self):
+    def test_candidates_include_skills_without_known_occupation_edges(self):
         occupation_uri = self.engine.frames["occupations"].loc[
             self.engine.frames["occupations"]["preferred_label"].eq("technical director"),
             "occupation_uri",
         ].iloc[0]
         relations = self.engine.frames["occupation_skill"]
-        all_skill_uris = set(
-            relations.loc[
-                relations["source_id"].eq(occupation_uri),
-                "target_id",
-            ].astype(str)
-        )
         skill_nodes = self.engine.frames["skills"]
-        names = skill_nodes.loc[
-            skill_nodes["skill_uri"].isin(all_skill_uris),
-            "preferred_label",
-        ].tolist()
-        result = self.engine.recommend(
-            names,
-            "technical director",
-            top_k=10,
+        linked_skill_uris = set(
+            relations.loc[relations["source_id"].eq(occupation_uri), "target_id"]
         )
-        self.assertEqual(result["recommendations"], [])
+        candidates = generate_candidates(skill_nodes, set())
+        self.assertEqual(len(candidates), len(skill_nodes))
+        self.assertTrue(
+            set(candidates["skill_uri"]).difference(linked_skill_uris)
+        )
+
+    def test_top_k_rejects_fractional_and_negative_values(self):
+        for top_k in (-1, 1.5, True):
+            with self.subTest(top_k=top_k):
+                with self.assertRaises(ValueError):
+                    self.engine.recommend([], "technical director", top_k=top_k)
 
     def test_duplicate_and_unknown_skills_are_separated(self):
         matched, unmatched = process_skill_profile(

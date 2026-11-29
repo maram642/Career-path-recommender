@@ -3,23 +3,199 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 import numpy as np
 import pandas as pd
 import torch
+from torch_geometric.data import Data
 
 from src.gnn.graph_data import (
     GraphProtocol,
     build_pyg_data,
     load_graph_tables,
+    sample_negative_pairs,
     split_positive_edges,
 )
 from src.gnn.models import GraphSAGELinkPredictor, RGCNLinkPredictor
+from src.gnn.training import evaluate_binary, pair_tensors
+from src.data.ranking_candidates import build_ranking_candidates
 
 
 RANDOM_SEED = 42
+
+
+@dataclass(frozen=True)
+class GNNEvaluationContext:
+    frames: dict[str, pd.DataFrame]
+    positives: dict[str, pd.DataFrame]
+    negatives: dict[str, pd.DataFrame]
+    data: Data
+    occupation_offset: int
+    skill_offset: int
+    complete_positive_pairs: set[tuple[str, str]]
+
+
+def build_gnn_evaluation_context(root: Path) -> GNNEvaluationContext:
+    """Load splits and build the train-only message-passing graph once."""
+    frames = load_graph_tables(Path(root))
+    protocol = GraphProtocol(
+        seed=RANDOM_SEED,
+        ranking_negatives_per_positive=10,
+    )
+    positives = split_positive_edges(frames["occupation_skill"], protocol)
+    negatives = sample_negative_pairs(
+        frames["occupations"],
+        frames["skills"],
+        positives,
+        protocol,
+    )
+    data, _, offsets = build_pyg_data(frames, positives["train"])
+    complete_positive_pairs = set(
+        zip(
+            frames["occupation_skill"]["source_id"].astype(str),
+            frames["occupation_skill"]["target_id"].astype(str),
+        )
+    )
+    return GNNEvaluationContext(
+        frames=frames,
+        positives=positives,
+        negatives=negatives,
+        data=data,
+        occupation_offset=int(offsets["occupation_offset"][0]),
+        skill_offset=int(offsets["skill_offset"][0]),
+        complete_positive_pairs=complete_positive_pairs,
+    )
+
+
+class GNNLinkPredictorEvaluator:
+    """Reuse one checkpoint's embeddings across validation and test evaluation."""
+
+    def __init__(
+        self,
+        context: GNNEvaluationContext,
+        root: Path,
+        checkpoint_name: str,
+        model_name: str,
+    ) -> None:
+        self.context = context
+        self.model_name = model_name
+        self.model: GraphSAGELinkPredictor | RGCNLinkPredictor
+        if model_name == "GraphSAGE":
+            self.model = GraphSAGELinkPredictor(
+                in_channels=context.data.num_node_features,
+                hidden_channels=64,
+                embedding_channels=32,
+                dropout=0.25,
+            )
+        elif model_name == "R-GCN":
+            self.model = RGCNLinkPredictor(
+                in_channels=context.data.num_node_features,
+                num_relations=6,
+                hidden_channels=48,
+                embedding_channels=24,
+                num_bases=8,
+                dropout=0.25,
+            )
+        else:
+            raise ValueError(f"Unknown GNN model: {model_name}")
+
+        checkpoint = Path(root) / "models" / "gnn" / checkpoint_name
+        if not checkpoint.is_file():
+            raise FileNotFoundError(checkpoint)
+        self.model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
+        self.model.eval()
+        with torch.no_grad():
+            if isinstance(self.model, RGCNLinkPredictor):
+                self.embeddings = self.model.encode(
+                    context.data.x,
+                    context.data.edge_index,
+                    context.data.edge_type,
+                )
+            else:
+                self.embeddings = self.model.encode(
+                    context.data.x,
+                    context.data.edge_index,
+                )
+
+    def evaluate(
+        self,
+        split_name: str,
+    ) -> tuple[dict[str, float], pd.DataFrame, pd.DataFrame]:
+        if split_name not in {"validation", "test"}:
+            raise ValueError("split_name must be 'validation' or 'test'")
+
+        split_positive = self.context.positives[split_name]
+        excluded_splits = (
+            ("train",)
+            if split_name == "validation"
+            else ("train", "validation")
+        )
+        excluded_pairs = set()
+        for excluded_split in excluded_splits:
+            excluded_pairs.update(
+                zip(
+                    self.context.negatives[excluded_split]["source_id"],
+                    self.context.negatives[excluded_split]["target_id"],
+                )
+            )
+        candidates = build_ranking_candidates(
+            split_positive,
+            self.context.complete_positive_pairs,
+            self.context.frames["occupations"],
+            self.context.frames["skills"],
+            negatives_per_positive=10,
+            seed=RANDOM_SEED + (1 if split_name == "validation" else 2),
+            excluded_pairs=excluded_pairs,
+        )
+
+        binary_source, binary_target, binary_labels = pair_tensors(
+            split_positive,
+            self.context.negatives[split_name],
+            self.context.occupation_offset,
+            self.context.skill_offset,
+        )
+        with torch.no_grad():
+            binary_logits = self.model.decode(
+                self.embeddings,
+                binary_source,
+                binary_target,
+            )
+            binary_metrics = evaluate_binary(binary_labels, binary_logits)
+            source_tensor = torch.tensor(
+                self.context.occupation_offset
+                + candidates["source_idx"].astype(int).to_numpy(),
+                dtype=torch.long,
+            )
+            target_tensor = torch.tensor(
+                self.context.skill_offset
+                + candidates["target_idx"].astype(int).to_numpy(),
+                dtype=torch.long,
+            )
+            scores = torch.sigmoid(
+                self.model.decode(self.embeddings, source_tensor, target_tensor)
+            ).cpu().numpy()
+
+        ranking_frame = candidates[["source_uri", "target_uri", "label"]].copy()
+        ranking_frame["score"] = scores
+        metrics, per_occupation = ranking_metrics_for_frame(ranking_frame)
+        metrics.update(
+            {
+                **binary_metrics,
+                "model": self.model_name,
+                "evaluation_split": split_name,
+                "candidate_protocol": (
+                    f"{split_name}_positive_plus_10_unique_unlinked_skills_per_positive"
+                ),
+                "ranking_candidate_count": int(len(ranking_frame)),
+                "evaluation_occupations": int(
+                    ranking_frame["source_uri"].nunique()
+                ),
+            }
+        )
+        return metrics, per_occupation, ranking_frame
 
 
 def ndcg_at_k(relevance: np.ndarray, k: int) -> float:
@@ -56,7 +232,7 @@ def ranking_metrics_for_frame(
             hits = int(top["label"].sum())
             record[f"Precision@{k}"] = hits / k
             record[f"Recall@{k}"] = hits / relevant_total if relevant_total else 0.0
-            relevance = top["label"].to_numpy(dtype=np.float64)
+            relevance = ranked["label"].to_numpy(dtype=np.float64)
             record[f"NDCG@{k}"] = ndcg_at_k(relevance, k)
         rows.append(record)
     per_occupation = pd.DataFrame(rows)
@@ -72,105 +248,17 @@ def build_gnn_ranking_frame(
     root: Path,
     checkpoint_name: str,
     model_name: str,
+    split_name: str = "test",
 ) -> tuple[dict[str, float], pd.DataFrame, pd.DataFrame]:
-    """Reevaluate an existing GNN checkpoint with a 10-negative ranking protocol."""
-    root = Path(root)
-    frames = load_graph_tables(root)
-    protocol = GraphProtocol(
-        seed=RANDOM_SEED,
-        ranking_negatives_per_positive=10,
+    """Evaluate one GNN checkpoint on a fixed split and collision-safe candidate pool."""
+    context = build_gnn_evaluation_context(root)
+    evaluator = GNNLinkPredictorEvaluator(
+        context,
+        root,
+        checkpoint_name,
+        model_name,
     )
-    positives = split_positive_edges(frames["occupation_skill"], protocol)
-    data, _, offsets = build_pyg_data(frames, positives["train"])
-    occupation_offset = int(offsets["occupation_offset"][0])
-    skill_offset = int(offsets["skill_offset"][0])
-
-    if model_name == "GraphSAGE":
-        model = GraphSAGELinkPredictor(
-            in_channels=data.num_node_features,
-            hidden_channels=64,
-            embedding_channels=32,
-            dropout=0.25,
-        )
-        edge_type_model = False
-    elif model_name == "R-GCN":
-        model = RGCNLinkPredictor(
-            in_channels=data.num_node_features,
-            num_relations=6,
-            hidden_channels=48,
-            embedding_channels=24,
-            num_bases=8,
-            dropout=0.25,
-        )
-        edge_type_model = True
-    else:
-        raise ValueError(f"Unknown GNN model: {model_name}")
-    checkpoint = root / "models" / "gnn" / checkpoint_name
-    if not checkpoint.is_file():
-        raise FileNotFoundError(checkpoint)
-    model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
-    model.eval()
-
-    rng = np.random.default_rng(RANDOM_SEED + 1)
-    complete_positive = set(
-        zip(
-            frames["occupation_skill"]["source_id"],
-            frames["occupation_skill"]["target_id"],
-        )
-    )
-    skill_ids = frames["skills"]["skill_uri"].tolist()
-    skill_local = frames["skills"].set_index("skill_uri")["skill_idx"]
-    occupation_local = frames["occupations"].set_index("occupation_uri")["occupation_idx"]
-
-    ranking_rows = []
-    with torch.no_grad():
-        if edge_type_model:
-            embeddings = model.encode(data.x, data.edge_index, data.edge_type)
-        else:
-            embeddings = model.encode(data.x, data.edge_index)
-
-        for row in positives["test"].itertuples(index=False):
-            ranking_rows.append(
-                {"source_uri": row.source_id, "target_uri": row.target_id, "label": 1}
-            )
-            for _ in range(protocol.ranking_negatives_per_positive):
-                skill_uri = str(rng.choice(skill_ids))
-                pair = (row.source_id, skill_uri)
-                if pair in complete_positive:
-                    continue
-                ranking_rows.append(
-                    {"source_uri": row.source_id, "target_uri": skill_uri, "label": 0}
-                )
-        ranking_frame = pd.DataFrame(ranking_rows).drop_duplicates(
-            ["source_uri", "target_uri"]
-        )
-        source_indices = (
-            ranking_frame["source_uri"].map(occupation_local).astype(int).to_numpy()
-        )
-        target_indices = (
-            ranking_frame["target_uri"].map(skill_local).astype(int).to_numpy()
-        )
-        source_tensor = torch.tensor(
-            occupation_offset + source_indices,
-            dtype=torch.long,
-        )
-        target_tensor = torch.tensor(
-            skill_offset + target_indices,
-            dtype=torch.long,
-        )
-        scores = torch.sigmoid(
-            model.decode(embeddings, source_tensor, target_tensor)
-        ).cpu().numpy()
-    ranking_frame["score"] = scores
-    metrics, per_occupation = ranking_metrics_for_frame(ranking_frame)
-    metrics.update(
-        {
-            "model": model_name,
-            "candidate_protocol": "test_positive_plus_10_negative_skills",
-            "test_occupations": int(ranking_frame["source_uri"].nunique()),
-        }
-    )
-    return metrics, per_occupation, ranking_frame
+    return evaluator.evaluate(split_name)
 
 
 def aggregate_saved_comparison(root: Path) -> pd.DataFrame:
@@ -245,6 +333,7 @@ def write_phase7_outputs(
     figure_dir.mkdir(parents=True, exist_ok=True)
     comparison_path = report_dir / "model_comparison.csv"
     comparison.to_csv(comparison_path, index=False)
+    comparison.to_csv(root / "reports" / "model_comparison.csv", index=False)
 
     per_occupation = []
     for model_name, frame in gnn_details.items():
@@ -289,9 +378,16 @@ def write_phase7_outputs(
             "seed": RANDOM_SEED,
             "positive_split": "70/10/20",
             "negative_protocol": "known positive pairs excluded",
-            "ranking_protocol": "test positive plus 10 negative skills",
+            "ranking_protocol": (
+                "held-out positives plus 10 unique sampled skills per positive, "
+                "excluding every known positive pair and binary train/validation "
+                "negative pairs"
+            ),
             "classical_validation": "saved Phase 5 artifacts",
-            "gnn_validation": "reranked saved GraphSAGE/R-GCN checkpoints",
+            "gnn_test_evaluation": (
+                "saved GraphSAGE/R-GCN checkpoints evaluated using the fixed "
+                "test candidate protocol"
+            ),
             "no_gnn_retraining": True,
             "no_classical_retraining": True,
         },

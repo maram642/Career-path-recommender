@@ -37,10 +37,12 @@ The Phase 5 protocol is reused:
 - 10% positive validation edges
 - 20% positive test edges
 - Seed 42
-- One negative pair per positive for split training
-- 10 negative candidates per test positive for ranking
+- One unique negative pair per positive for train, validation and test binary evaluation
+- Binary negative pairs are disjoint across the three splits.
+- 10 unique negative ranking candidates per held-out positive and occupation
+- Test ranking candidates exclude known positive pairs and binary train/validation negatives.
 
-Negative pairs are absent from the complete positive relationship set.
+Negative pairs are absent from the complete positive relationship set. The test split has six held-out occupation-skill pairs with an alternate Job-Occupation-Job-Skill two-hop path in the current LinkedIn graph; this external evidence is retained and documented rather than treated as direct target-edge leakage.
 
 ## Implemented models
 
@@ -70,4 +72,4 @@ python -m unittest tests/test_phase6_gnn.py
 
 ## Inference limitation
 
-`src/gnn/recommender.py` excludes existing skill indices and ranks remaining ESCO skills. It is ready for future occupation or skill URI mapping, but it should not be used to recommend held-out or unseen entities before a graph ID mapping and deployment check is added.
+The Phase 8 engine maps occupation/skill URIs to local graph indices, scores the full skill catalogue, and excludes skills matched from the user's profile. It does not create user nodes or claim to learn individual preferences.
