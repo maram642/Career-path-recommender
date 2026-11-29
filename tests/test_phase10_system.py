@@ -57,12 +57,13 @@ class Phase10SystemTests(unittest.TestCase):
         self.assertIsInstance(state, dict)
 
     def test_runtime_cache_is_valid_when_present(self):
-        cache = ROOT / "models" / "phase8" / "graphsage_runtime.pt"
+        cache = ROOT / "models" / "phase8" / "model_runtime.pt"
         if cache.is_file():
             payload = torch.load(cache, map_location="cpu")
             self.assertEqual(int(payload["in_channels"]), 70)
             self.assertEqual(int(payload["num_nodes"]), 139068)
             self.assertIn("embeddings", payload)
+            self.assertIn("signature", payload)
 
     def test_graphsage_and_rgcn_forward_pass(self):
         graphsage = GraphSAGELinkPredictor(70, 64, 32)
@@ -107,7 +108,7 @@ class Phase10SystemTests(unittest.TestCase):
         )
         self.assertEqual(len(result["unmatched_skills"]), 1)
 
-    def test_complete_profile_no_missing_recommendations(self):
+    def test_complete_occupation_profile_still_excludes_acquired_skills(self):
         occupation_uri = self.frames["occupations"].loc[
             self.frames["occupations"]["preferred_label"].eq("technical director"),
             "occupation_uri",
@@ -123,7 +124,9 @@ class Phase10SystemTests(unittest.TestCase):
             "preferred_label",
         ].tolist()
         result = self.engine.recommend(names, "technical director", top_k=10)
-        self.assertEqual(result["recommendations"], [])
+        acquired = {item["esco_uri"] for item in result["matched_skills"]}
+        recommended = {item["skill_uri"] for item in result["recommendations"]}
+        self.assertTrue(recommended.isdisjoint(acquired))
 
     def test_recommendation_validity_ranking_and_reproducibility(self):
         first = self.engine.recommend([], "technical director", top_k=10)
@@ -157,14 +160,46 @@ class Phase10SystemTests(unittest.TestCase):
                 "Rank": rank,
                 "Skill": item["skill_name"],
                 "Score": round(item["model_score"], 4),
-                "ESO URI": item["skill_uri"],
+                "ESCO URI": item["skill_uri"],
             }
             for rank, item in enumerate(result["recommendations"], start=1)
         ]
         output = pd.DataFrame(rows).to_csv(index=False)
         parsed = list(csv.DictReader(io.StringIO(output)))
         self.assertEqual(len(parsed), 5)
-        self.assertEqual(set(parsed[0]), {"Rank", "Skill", "Score", "ESO URI"})
+        self.assertEqual(set(parsed[0]), {"Rank", "Skill", "Score", "ESCO URI"})
+
+    def test_data_scientist_end_to_end_recommendation(self):
+        result = self.engine.recommend(
+            ["Python", "SQL", "Pandas", "Machine Learning"],
+            "Data Scientist",
+            top_k=5,
+        )
+        self.assertEqual(result["occupation_match"]["status"], "matched")
+        self.assertTrue(result["matched_skills"])
+        existing = {item["esco_uri"] for item in result["matched_skills"]}
+        recommendations = result["recommendations"]
+        self.assertTrue(recommendations)
+        self.assertTrue(
+            {item["skill_uri"] for item in recommendations}.isdisjoint(existing)
+        )
+        scores = [item["model_score"] for item in recommendations]
+        self.assertTrue(torch.isfinite(torch.tensor(scores)).all())
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+        payload = pd.DataFrame(
+            [
+                {
+                    "Rank": rank,
+                    "Skill": item["skill_name"],
+                    "Score": item["model_score"],
+                    "ESCO URI": item["skill_uri"],
+                }
+                for rank, item in enumerate(recommendations, start=1)
+            ]
+        ).to_csv(index=False)
+        parsed = list(csv.DictReader(io.StringIO(payload)))
+        self.assertEqual(len(parsed), len(recommendations))
 
     def test_model_loading_missing_checkpoint_is_safe(self):
         fake_checkpoint = ROOT / "models" / "phase7" / "missing_checkpoint.pt"

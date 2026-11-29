@@ -1,7 +1,14 @@
 # Local data, generated reports, and trained model artifacts
 /data/
 /models/
-/reports/
+/reports/*
+!/reports/project_audit.md
+!/reports/model_comparison.csv
+!/reports/evaluation_report.md
+!/reports/final_project_status.md
+!/reports/phase10/
+/reports/phase10/*
+!/reports/phase10/phase10_test_report.json
 
 # Python
 __pycache__/

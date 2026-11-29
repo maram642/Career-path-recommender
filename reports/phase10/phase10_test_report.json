@@ -1,0 +1,35 @@
+{
+  "phase": 10,
+  "application": "Career-Path Recommendation Using Graph Neural Networks",
+  "validation": {
+    "command": "python -m pytest -q",
+    "exit_code": 0,
+    "elapsed_seconds": 220.66,
+    "passed": 33,
+    "failed": 0,
+    "subtests_passed": 3,
+    "warnings": 129,
+    "summary": "33 passed, 129 warnings, 3 subtests passed in 220.66s"
+  },
+  "streamlit_startup": {
+    "command": "python -m streamlit run app.py --server.headless true --server.port 8765 --server.fileWatcherType none",
+    "http_get_root_status": 200,
+    "browser_interaction_tested": false
+  },
+  "runtime_cache": {
+    "path": "models/phase8/model_runtime.pt",
+    "cache_signature_includes": [
+      "selected checkpoint metadata",
+      "integrated graph table metadata",
+      "selected model and parameters",
+      "random seed"
+    ]
+  },
+  "launch_command": "python -m streamlit run app.py",
+  "known_limitations": [
+    "Corrected baseline and GNN training/evaluation experiments were not rerun.",
+    "Only one experiment seed is configured; there is no statistical superiority evidence.",
+    "The Streamlit HTTP readiness check did not exercise browser interactions.",
+    "The recommendation graph has no individual-user nodes."
+  ]
+}

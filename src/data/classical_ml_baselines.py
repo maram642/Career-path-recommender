@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Iterable
 
 import numpy as np
-import pandas as np_pd
 import pandas as pd
 from sklearn.metrics import (
     average_precision_score,
     confusion_matrix,
     f1_score,
-    precision_recall_curve,
     precision_score,
     recall_score,
     roc_auc_score,
-    roc_curve,
+)
+
+from src.data.negative_sampling import (
+    sample_negative_pairs as sample_shared_negative_pairs,
 )
 
 
@@ -89,7 +89,6 @@ def split_positive_edges(
     positive["occupation_skill_pair"] = (
         positive["source_id"] + "\x1f" + positive["target_id"]
     )
-    rng = np.random.default_rng(seed)
     shuffled = positive.sample(frac=1, random_state=seed).reset_index(drop=True)
     n = len(shuffled)
     train_end = int(n * 0.70)
@@ -113,80 +112,13 @@ def sample_negative_pairs(
     seed: int,
 ) -> dict[str, pd.DataFrame]:
     """Sample pairs absent from the complete positive relationship set."""
-    complete_positive = set(
-        zip(
-            positive_splits["train"]["source_id"],
-            positive_splits["train"]["target_id"],
-        )
+    return sample_shared_negative_pairs(
+        occupations,
+        skills,
+        positive_splits,
+        count_per_positive=count_per_positive,
+        seed=seed,
     )
-    complete_positive.update(
-        zip(
-            positive_splits["validation"]["source_id"],
-            positive_splits["validation"]["target_id"],
-        )
-    )
-    complete_positive.update(
-        zip(
-            positive_splits["test"]["source_id"],
-            positive_splits["test"]["target_id"],
-        )
-    )
-    occupation_ids = occupations["occupation_uri"].astype(str).tolist()
-    skill_ids = skills["skill_uri"].astype(str).tolist()
-    occupation_idx = occupations.set_index("occupation_uri")["occupation_idx"]
-    skill_idx = skills.set_index("skill_uri")["skill_idx"]
-    rng = np.random.default_rng(seed)
-    outputs = {}
-
-    for split_name, positive in positive_splits.items():
-        positive_count = len(positive)
-        if split_name == "train":
-            wanted = positive_count
-        else:
-            wanted = positive_count
-        negative_rows = []
-        sampled_pairs: set[tuple[str, str]] = set()
-        attempts = 0
-        while len(negative_rows) < wanted:
-            batch_size = min(100000, max(wanted * 2, 10000))
-            occupation_choices = occupation_ids
-            selected_occupations = rng.choice(
-                occupation_choices,
-                size=batch_size,
-                replace=True,
-            )
-            selected_skills = rng.choice(
-                skill_ids,
-                size=batch_size,
-                replace=True,
-            )
-            for occupation_id, skill_id in zip(selected_occupations, selected_skills):
-                pair = (str(occupation_id), str(skill_id))
-                if pair in complete_positive:
-                    continue
-                if pair in sampled_pairs:
-                    continue
-                sampled_pairs.add(pair)
-                negative_rows.append(
-                    {
-                        "source_idx": str(occupation_idx.loc[pair[0]]),
-                        "target_idx": str(skill_idx.loc[pair[1]]),
-                        "source_id": pair[0],
-                        "target_id": pair[1],
-                        "esco_relation_type": "",
-                    }
-                )
-                if len(negative_rows) >= wanted:
-                    break
-            attempts += 1
-            if attempts > 100:
-                raise RuntimeError(f"Could not sample negatives for {split_name}")
-        negatives = pd.DataFrame(negative_rows)
-        negatives = negatives.drop_duplicates(["source_id", "target_id"])
-        if len(negatives) < wanted:
-            raise RuntimeError(f"Only sampled {len(negatives)} unique negatives for {wanted}")
-        outputs[split_name] = negatives.iloc[:wanted].copy()
-    return outputs
 
 
 def build_training_features(

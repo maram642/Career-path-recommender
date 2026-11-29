@@ -2,12 +2,12 @@
 
 ## Architecture
 
-Phase 8 reuses the selected GraphSAGE checkpoint from Phase 7.
+Phase 8 reuses the validation-selected GraphSAGE or R-GCN checkpoint from Phase 7.
 
 The engine has four components:
 
 - `profile_processor.py`: normalizes and matches user skills and target occupations
-- `candidate_generator.py`: creates target-specific ESCO skill candidates
+- `candidate_generator.py`: creates eligible candidates from the ESCO skill catalogue
 - `explainer.py`: produces dataset-grounded supporting information
 - `engine.py`: loads the graph and checkpoint, scores candidates, excludes acquired skills, and ranks results
 
@@ -29,15 +29,15 @@ Accepted LinkedIn job-title mappings can be reused when a target is not itself a
 
 ## Candidate generation
 
-Candidates are only ESCO skills associated with the target occupation in the complete occupation-skill graph. A matched existing skill is removed before ranking.
+Candidates are all unique ESCO skills except those already matched in the user's profile. Candidate generation does not inspect the complete target occupation-skill relation table, avoiding an oracle that restricts recommendations to known positive links. Consequently, a result can lack a direct ESCO occupation-skill relationship; this is disclosed in the explanation fields.
 
 This avoids recommending every skill in the ESCO taxonomy and preserves occupation context.
 
 ## Model scoring
 
-GraphSAGE calculates a sigmoid-compatible occupation-skill score from its trained MLP decoder.
+The selected GNN calculates a sigmoid-compatible occupation-skill score from its trained MLP decoder. R-GCN inference retains the six typed forward/reverse relations.
 
-The score is an estimate of occupation-skill compatibility. It does not represent an individual user's personal preference or likelihood of career success.
+The score is an uncalibrated compatibility score. It does not represent an individual user's personal preference or likelihood of career success.
 
 Personalization is currently implemented as:
 
@@ -54,7 +54,7 @@ Each output includes:
 - ESCO URI
 - model score
 - skill description
-- essential/optional relationship metadata when present
+- essential/optional relationship metadata when a direct ESCO link is present
 
 The engine never claims that a skill is essential unless the ESCO relationship field says so.
 
@@ -64,4 +64,4 @@ The engine never claims that a skill is essential unless the ESCO relationship f
 - Ambiguous and unknown profile inputs are reported rather than forced.
 - LinkedIn skill-category mappings are not used to generate personalized user skills.
 - Fuzzy scores are matching evidence, not calibrated probabilities.
-- The selected model was chosen from one-seed evaluation artifacts.
+- One seed is currently used; the Phase 7 evaluation must be rerun under the corrected protocol before claiming final results.
